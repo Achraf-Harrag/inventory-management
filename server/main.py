@@ -1,7 +1,8 @@
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from typing import List, Optional
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
+from datetime import datetime, timedelta
 from mock_data import inventory_items, orders, demand_forecasts, backlog_items, spending_summary, monthly_spending, category_spending, recent_transactions, purchase_orders
 
 app = FastAPI(title="Factory Inventory Management System")
@@ -89,6 +90,43 @@ class DemandForecast(BaseModel):
     forecasted_demand: int
     trend: str
     period: str
+    # Restocking fields; defaulted so older data without them still validates
+    category: Optional[str] = None
+    unit_cost: float = 0.0
+    current_stock: int = 0
+
+class RestockRecommendation(BaseModel):
+    sku: str
+    name: str
+    category: Optional[str] = None
+    shortfall: int
+    unit_cost: float
+    recommended_quantity: int
+    line_total: float
+    lead_time_days: int
+
+class RestockRecommendationResponse(BaseModel):
+    budget: float
+    items: List[RestockRecommendation]
+    total_cost: float
+    remaining_budget: float
+
+class RestockOrderItem(BaseModel):
+    sku: str
+    quantity: int = Field(gt=0)
+
+class RestockOrderRequest(BaseModel):
+    items: List[RestockOrderItem] = Field(min_length=1)
+
+class SubmittedOrder(BaseModel):
+    id: str
+    order_number: str
+    items: List[dict]
+    total_value: float
+    order_date: str
+    lead_time_days: int
+    expected_delivery: str
+    status: str
 
 class BacklogItem(BaseModel):
     id: str
@@ -178,6 +216,97 @@ def get_backlog():
         item_dict["has_purchase_order"] = has_po
         result.append(item_dict)
     return result
+
+# Restocking
+# Demo assumption: supplier lead times by category (days). Unknown categories use the default.
+CATEGORY_LEAD_TIME_DAYS = {
+    "Actuators": 21,
+    "Circuit Boards": 10,
+    "Controllers": 14,
+    "Power Supplies": 12,
+    "Sensors": 7,
+}
+DEFAULT_LEAD_TIME_DAYS = 14
+
+# Orders placed via the Restocking tab. In-memory only, reset on restart.
+submitted_orders: list = []
+
+def lead_time_for(category: Optional[str]) -> int:
+    return CATEGORY_LEAD_TIME_DAYS.get(category or "", DEFAULT_LEAD_TIME_DAYS)
+
+@app.get("/api/restocking/recommendations", response_model=RestockRecommendationResponse)
+def get_restock_recommendations(budget: float = Query(..., ge=0)):
+    """Recommend restock quantities from the demand forecast within a budget"""
+    # Greedy fill: items with the largest shortfall (forecast demand minus stock) get budget first,
+    # each capped at its shortfall and at what the remaining budget can afford. Items with no
+    # shortfall or no price are skipped. This is a heuristic, not an optimal knapsack solution.
+    candidates = []
+    for f in demand_forecasts:
+        shortfall = f["forecasted_demand"] - f.get("current_stock", 0)
+        if shortfall > 0 and f.get("unit_cost", 0) > 0:
+            candidates.append((shortfall, f))
+    candidates.sort(key=lambda c: c[0], reverse=True)
+
+    remaining = budget
+    items = []
+    for shortfall, f in candidates:
+        qty = min(shortfall, int(remaining // f["unit_cost"]))
+        if qty <= 0:
+            continue
+        line_total = round(qty * f["unit_cost"], 2)
+        remaining = round(remaining - line_total, 2)
+        items.append({
+            "sku": f["item_sku"],
+            "name": f["item_name"],
+            "category": f.get("category"),
+            "shortfall": shortfall,
+            "unit_cost": f["unit_cost"],
+            "recommended_quantity": qty,
+            "line_total": line_total,
+            "lead_time_days": lead_time_for(f.get("category")),
+        })
+
+    total_cost = round(sum(i["line_total"] for i in items), 2)
+    return {"budget": budget, "items": items, "total_cost": total_cost, "remaining_budget": round(budget - total_cost, 2)}
+
+@app.post("/api/restocking/orders", response_model=SubmittedOrder, status_code=201)
+def create_restock_order(request: RestockOrderRequest):
+    """Submit a restocking order"""
+    forecasts = {f["item_sku"]: f for f in demand_forecasts}
+    order_items = []
+    for item in request.items:
+        forecast = forecasts.get(item.sku)
+        if not forecast:
+            raise HTTPException(status_code=404, detail=f"SKU {item.sku} not found in demand forecast")
+        order_items.append({
+            "sku": item.sku,
+            "name": forecast["item_name"],
+            "quantity": item.quantity,
+            "unit_price": forecast["unit_cost"],
+            "category": forecast.get("category"),
+            "lead_time_days": lead_time_for(forecast.get("category")),
+        })
+
+    # The order arrives when its slowest item does
+    lead_time_days = max(i["lead_time_days"] for i in order_items)
+    now = datetime.now()
+    order = {
+        "id": f"SO-{len(submitted_orders) + 1}",
+        "order_number": f"RST-{now.year}-{len(submitted_orders) + 1:04d}",
+        "items": order_items,
+        "total_value": round(sum(i["quantity"] * i["unit_price"] for i in order_items), 2),
+        "order_date": now.isoformat(timespec="seconds"),
+        "lead_time_days": lead_time_days,
+        "expected_delivery": (now + timedelta(days=lead_time_days)).isoformat(timespec="seconds"),
+        "status": "Submitted",
+    }
+    submitted_orders.append(order)
+    return order
+
+@app.get("/api/restocking/orders", response_model=List[SubmittedOrder])
+def get_submitted_orders():
+    """Get submitted restocking orders, newest first"""
+    return list(reversed(submitted_orders))
 
 @app.get("/api/dashboard/summary")
 def get_dashboard_summary(
